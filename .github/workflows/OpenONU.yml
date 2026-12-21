@@ -1,0 +1,1386 @@
+name: OpenONU Unified Multi-Platform & Dual-Kernel Firmware Build
+
+# ==============================================================================
+# OpenONU 统一多硬件、双内核模块化编译工作流 (Production CI/CD)
+#
+# 适用平台与默认策略:
+#   - Airoha AN7581 (14 款机型): 支持 Linux 7.4-rc6 & Linux 6.18.66 LTS
+#   - Airoha AN7583 ( 2 款机型): 支持 Linux 7.4-rc6 & Linux 6.18.66 LTS
+#   - Realtek RTL9617C (10 款机型): 原生 Linux 7.4-rc6 (自动探测源码树是否支持 6.18)
+#   - 默认行为: 双内核 (7.4 + 6.18) x 全硬件 (AN7581 + AN7583 + RTL9617C) 全部编译
+#
+# 架构特性:
+#   1. 双模式自适应: 既可直接放入 OpenONU/OpenONU Fork 仓库，也可放入独立编译仓库自动拉取上游
+#   2. 能力感知动态矩阵: 自动探测 target/linux/*/Makefile，对不支持的 (平台, 内核) 自动剪枝
+#   3. 借鉴 PonWRT-TYFZA1 与 RTL9617C-OpenWrt-ImmortalWrt 模块化参数风格:
+#      支持 custom_devices / config_file / extra_packages / release_tag / replace_release
+#   4. 原子发布 + 零碰撞归档: .itb 自动注入内核标签防覆盖，Draft 分批校验上传后原子转正
+#   5. 修复原脚本单机裁剪崩溃 BUG: 动态校验机型数量与 U-Boot 48MiB/16MiB 内存窗口门禁
+# ==============================================================================
+
+on:
+  workflow_dispatch:
+    inputs:
+      platforms:
+        description: '目标硬件平台 (默认 all = 全硬件编译)'
+        required: false
+        default: 'all'
+        type: choice
+        options:
+          - all
+          - airoha
+          - an7581
+          - an7583
+          - rtl9617c
+      kernels:
+        description: '目标内核版本 (默认 all = 双内核 7.4-rc6 + 6.18.66 LTS)'
+        required: false
+        default: 'all'
+        type: choice
+        options:
+          - all
+          - '7.4'
+          - '6.18'
+      custom_devices:
+        description: '自定义机型白名单 (逗号/空格分隔，留空=所选平台全机型；例: fiberhome_hg5382a,tianyi_tyfza1_2p5g)'
+        required: false
+        default: ''
+        type: string
+      upstream_ref:
+        description: '源码分支/Tag/Commit (留空=当前仓库默认分支或 UPSTREAM_REF)'
+        required: false
+        default: ''
+        type: string
+      config_file:
+        description: '附加 .config 片段相对路径 (参考 PonWRT-TYFZA1，如 configs/custom.config，可留空)'
+        required: false
+        default: ''
+        type: string
+      extra_packages:
+        description: '额外软件包 (空格分隔，例: htop iperf3 -tailscale；前缀 - 表示禁用)'
+        required: false
+        default: ''
+        type: string
+      enable_ccache:
+        description: '启用受限 ccache 加速 (单切片限 1.2G，防触发 GitHub 10GB 缓存上限)'
+        required: false
+        default: false
+        type: boolean
+      publish_release:
+        description: '编译完成后发布 GitHub Release (关闭则仅保留 Workflow Artifacts)'
+        required: false
+        default: true
+        type: boolean
+      release_tag:
+        description: '自定义 Release 标签 (留空自动生成 vYYYYMMDD-r<run_number>)'
+        required: false
+        default: ''
+        type: string
+      replace_release:
+        description: '若同名 release_tag 已存在，先清理旧 Release/Tag 再重新发布'
+        required: false
+        default: false
+        type: boolean
+      allow_partial_release:
+        description: '矩阵部分失败时仍发布成功切片固件 (将标注 [PARTIAL] 警示)'
+        required: false
+        default: false
+        type: boolean
+      upload_build_logs:
+        description: '成功时一并归档精简配置差异与构建清单 (失败时始终自动上传详细错误日志)'
+        required: false
+        default: true
+        type: boolean
+
+  # 定时自动巡检构建 (北京时间 07:07 = UTC 23:07)
+  # 默认由 env.ENABLE_SCHEDULE_BUILD 控制开关，防止刚部署即意外耗费配额
+  schedule:
+    - cron: '7 23 * * *'
+
+# ------------------------------------------------------------------------------
+# 全局模块化参数集中配置区 (修改此处即可全局生效，无需改动下方构建逻辑)
+# ------------------------------------------------------------------------------
+env:
+  # 上游源码仓库与默认分支 (当在独立仓库运行或显式指定 upstream_ref 时生效)
+  UPSTREAM_REPO: 'OpenONU/OpenONU'
+  UPSTREAM_REF: 'main'
+
+  # 定时构建开关 ('true' 启用定时巡检构建 / 'false' 仅响应手动 workflow_dispatch)
+  ENABLE_SCHEDULE_BUILD: 'false'
+  # 定时构建时检测上游 Commit 是否变化 ('true' 无变更则跳过构建，节省 CI 分钟数)
+  SKIP_IF_UPSTREAM_UNCHANGED: 'true'
+  # 定时构建默认参数 (默认双内核 + 全硬件)
+  SCHEDULE_PLATFORMS: 'all'
+  SCHEDULE_KERNELS: 'all'
+
+  # 缓存与存储策略 (GitHub 单仓库 Cache 上限 10 GiB)
+  ENABLE_DL_CACHE: 'true'
+  CCACHE_MAXSIZE: '1.2G'
+  ARTIFACT_RETENTION_DAYS: '7'
+
+  # 历史自动 Release 留存数量 (仅清理 vYYYYMMDD-r* 自动标签，不影响手工标签；0=不清理)
+  KEEP_AUTO_RELEASES: '10'
+
+# 并发控制:
+#   - 手动触发按 run_id 隔离，避免后一次触发误杀正在编译的长耗时任务
+#   - 定时任务共享 schedule 分组，且不强制取消进行中的构建
+concurrency:
+  group: openonu-unified-${{ github.workflow }}-${{ github.event_name == 'schedule' && 'schedule' || github.run_id }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  # ============================================================================
+  # STAGE 1: 规划与能力探测节点 (< 60s 快速校验、矩阵剪枝、上游变更检测)
+  # ============================================================================
+  prepare:
+    name: Plan Matrix & Probe Dual-Kernel Capabilities
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    outputs:
+      should_run: ${{ steps.plan.outputs.should_run }}
+      source_mode: ${{ steps.plan.outputs.source_mode }}
+      resolved_ref: ${{ steps.plan.outputs.resolved_ref }}
+      source_sha: ${{ steps.plan.outputs.source_sha }}
+      source_short_sha: ${{ steps.plan.outputs.source_short_sha }}
+      matrix: ${{ steps.plan.outputs.matrix }}
+      matrix_count: ${{ steps.plan.outputs.matrix_count }}
+      skipped_summary: ${{ steps.plan.outputs.skipped_summary }}
+      kernel_versions_json: ${{ steps.plan.outputs.kernel_versions_json }}
+      publish_release: ${{ steps.plan.outputs.publish_release }}
+      release_tag: ${{ steps.plan.outputs.release_tag }}
+      replace_release: ${{ steps.plan.outputs.replace_release }}
+      allow_partial_release: ${{ steps.plan.outputs.allow_partial_release }}
+      is_auto_tag: ${{ steps.plan.outputs.is_auto_tag }}
+    steps:
+      - name: Check schedule gate
+        id: gate
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT_NAME" = "schedule" ] && [ "${ENABLE_SCHEDULE_BUILD}" != "true" ]; then
+            echo "run=false" >> "$GITHUB_OUTPUT"
+            {
+              echo "### ⏭️ 定时构建已跳过"
+              echo "当前 \`env.ENABLE_SCHEDULE_BUILD\` 为 \`false\`。如需启用每日自动构建，请将其修改为 \`true\`。"
+            } >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Checkout workflow repository
+        if: steps.gate.outputs.run == 'true'
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 1
+
+      - name: Resolve OpenONU source tree (Fork or Standalone mode)
+        if: steps.gate.outputs.run == 'true'
+        id: source
+        env:
+          INPUT_REF: ${{ inputs.upstream_ref }}
+        run: |
+          set -euo pipefail
+          if [ -z "$INPUT_REF" ] && [ -f "configs/common.config" ] && [ -d "target/linux/airoha" ]; then
+            echo "Detected Fork/Local OpenONU repository."
+            SRC_DIR="$GITHUB_WORKSPACE"
+            SRC_MODE="local"
+            RESOLVED_REF="${GITHUB_REF_NAME:-main}"
+            SRC_SHA="$(git rev-parse HEAD)"
+          else
+            RESOLVED_REF="${INPUT_REF:-$UPSTREAM_REF}"
+            if ! printf '%s' "$RESOLVED_REF" | grep -Eq '^[A-Za-z0-9._/@-]+$'; then
+              echo "::error::Invalid upstream_ref: $RESOLVED_REF"
+              exit 1
+            fi
+            echo "Cloning https://github.com/${UPSTREAM_REPO}.git @ ${RESOLVED_REF} (shallow probe)..."
+            SRC_DIR="$GITHUB_WORKSPACE/openwrt_src"
+            SRC_MODE="remote"
+            git init "$SRC_DIR"
+            git -C "$SRC_DIR" remote add origin "https://github.com/${UPSTREAM_REPO}.git"
+            git -C "$SRC_DIR" fetch --depth 1 origin "$RESOLVED_REF"
+            git -C "$SRC_DIR" checkout --detach FETCH_HEAD
+            SRC_SHA="$(git -C "$SRC_DIR" rev-parse HEAD)"
+          fi
+          SHORT_SHA="${SRC_SHA:0:8}"
+          echo "src_dir=$SRC_DIR" >> "$GITHUB_OUTPUT"
+          echo "source_mode=$SRC_MODE" >> "$GITHUB_OUTPUT"
+          echo "resolved_ref=$RESOLVED_REF" >> "$GITHUB_OUTPUT"
+          echo "source_sha=$SRC_SHA" >> "$GITHUB_OUTPUT"
+          echo "source_short_sha=$SHORT_SHA" >> "$GITHUB_OUTPUT"
+          echo "Source Mode: $SRC_MODE | Ref: $RESOLVED_REF | Commit: $SHORT_SHA"
+
+      - name: Check upstream change (schedule deduplication)
+        if: steps.gate.outputs.run == 'true'
+        id: dedup
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          EVENT_NAME: ${{ github.event_name }}
+          TARGET_REPO: ${{ github.repository }}
+          SOURCE_SHA: ${{ steps.source.outputs.source_sha }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT_NAME" != "schedule" ] || [ "${SKIP_IF_UPSTREAM_UNCHANGED}" != "true" ]; then
+            echo "unchanged=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          LAST_TAG="$(gh release list --repo "$TARGET_REPO" --limit 5 --json tagName,isDraft \
+            --jq '[.[] | select(.isDraft == false and (.tagName | test("^v[0-9]{8}-r[0-9]+$")))] | .[0].tagName // ""' 2>/dev/null || true)"
+          if [ -n "$LAST_TAG" ]; then
+            NOTES="$(gh release view "$LAST_TAG" --repo "$TARGET_REPO" --json body --jq '.body' 2>/dev/null || true)"
+            if printf '%s' "$NOTES" | grep -q "source_sha:${SOURCE_SHA}"; then
+              echo "Upstream commit ${SOURCE_SHA} already released in ${LAST_TAG}; skipping scheduled build."
+              echo "unchanged=true" >> "$GITHUB_OUTPUT"
+              {
+                echo "### ⏭️ 上游源码无新提交，跳过本次定时构建"
+                echo "- 最新已发布 Release: \`${LAST_TAG}\`"
+                echo "- 源码 Commit: \`${SOURCE_SHA}\`"
+              } >> "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+          fi
+          echo "unchanged=false" >> "$GITHUB_OUTPUT"
+
+      - name: Probe kernels & build dynamic hardware matrix
+        id: plan
+        env:
+          GATE_RUN: ${{ steps.gate.outputs.run }}
+          UNCHANGED: ${{ steps.dedup.outputs.unchanged }}
+          SRC_DIR: ${{ steps.source.outputs.src_dir }}
+          SRC_MODE: ${{ steps.source.outputs.source_mode }}
+          RESOLVED_REF: ${{ steps.source.outputs.resolved_ref }}
+          SRC_SHA: ${{ steps.source.outputs.source_sha }}
+          SRC_SHORT_SHA: ${{ steps.source.outputs.source_short_sha }}
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_PLATFORMS: ${{ inputs.platforms }}
+          INPUT_KERNELS: ${{ inputs.kernels }}
+          INPUT_CUSTOM_DEVICES: ${{ inputs.custom_devices }}
+          INPUT_CONFIG_FILE: ${{ inputs.config_file }}
+          INPUT_EXTRA_PACKAGES: ${{ inputs.extra_packages }}
+          INPUT_PUBLISH_RELEASE: ${{ inputs.publish_release }}
+          INPUT_RELEASE_TAG: ${{ inputs.release_tag }}
+          INPUT_REPLACE_RELEASE: ${{ inputs.replace_release }}
+          INPUT_ALLOW_PARTIAL: ${{ inputs.allow_partial_release }}
+          RUN_NUMBER: ${{ github.run_number }}
+        run: |
+          python3 - << 'PY'
+          import datetime
+          import json
+          import os
+          import re
+          import sys
+
+          def set_out(k, v):
+              with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
+                  s = str(v)
+                  if "\n" in s:
+                      delim = "EOF_OPENONU_OUT"
+                      fh.write(f"{k}<<{delim}\n{s}\n{delim}\n")
+                  else:
+                      fh.write(f"{k}={s}\n")
+
+          def emit_skip():
+              set_out("should_run", "false")
+              set_out("source_mode", os.environ.get("SRC_MODE", ""))
+              set_out("resolved_ref", os.environ.get("RESOLVED_REF", ""))
+              set_out("source_sha", os.environ.get("SRC_SHA", ""))
+              set_out("source_short_sha", os.environ.get("SRC_SHORT_SHA", ""))
+              set_out("matrix", json.dumps({"include": []}))
+              set_out("matrix_count", "0")
+              set_out("skipped_summary", "")
+              set_out("kernel_versions_json", "{}")
+              set_out("publish_release", "false")
+              set_out("release_tag", "")
+              set_out("replace_release", "false")
+              set_out("allow_partial_release", "false")
+              set_out("is_auto_tag", "false")
+
+          if os.environ.get("GATE_RUN") != "true" or os.environ.get("UNCHANGED") == "true":
+              emit_skip()
+              sys.exit(0)
+
+          src_dir = os.environ["SRC_DIR"]
+          event_name = os.environ["EVENT_NAME"]
+
+          # ------------------------------------------------------------------
+          # 1. 权威硬件与每机型独立软件包注册表 (模块化集中定义)
+          # ------------------------------------------------------------------
+          FXS_UI = "luci-app-rtl9617c-fxs luci-i18n-rtl9617c-fxs-zh-cn"
+          FTTR_UI = "openwrt-fttr luci-app-fttr luci-i18n-fttr-zh-cn"
+
+          PLATFORM_CATALOG = {
+              "an7581": {
+                  "display_name": "Airoha AN7581",
+                  "family": "airoha",
+                  "target": "airoha",
+                  "subtarget": "an7581",
+                  "devices": {
+                      "nokia_xg-040g-md-ubi": "",
+                      "nokia_xg-040g-md-ubi-usb-sfp": "",
+                      "nokia_xg-040g-tf-ubi": "",
+                      "gemtek_xg2010g": "",
+                      "fiberhome_hg5382a": "",
+                      "fiberhome_hg5585f-ct": "",
+                      "fiberhome_hg5585f-cu": "",
+                      "fiberhome_hg5585f-ct-usb-sfp": "",
+                      "fiberhome_hg5585f-cu-usb-sfp": "",
+                      "fiberhome_an4475-g2": "",
+                      "znxt_zn504xg-d": "",
+                      "znxt_zn515xg-d": "",
+                      "unionman_ung00a": "",
+                      "h3c_hm2004-du": "",
+                  },
+              },
+              "an7583": {
+                  "display_name": "Airoha AN7583",
+                  "family": "airoha",
+                  "target": "airoha",
+                  "subtarget": "an7583",
+                  "devices": {
+                      "nokia_xg-040g-mf-ubi": "",
+                      "fiberhome_hg5580a-ubi": "",
+                  },
+              },
+              "rtl9617c": {
+                  "display_name": "Realtek RTL9617C",
+                  "family": "rtl9617c",
+                  "target": "rtl9617c",
+                  "subtarget": "generic",
+                  "devices": {
+                      "youhua_pt1500_h10_2p5g": FXS_UI,
+                      "youhua_pt1500_h01_2p5g": "",
+                      "youhua_pt1570_h10_cu_2p5g": FXS_UI,
+                      "youhua_pt1570_h10_ct_2p5g": FXS_UI,
+                      "youhua_pt1570_r10_4ge": "",
+                      "tianyi_tyfca1_2p5g": "",
+                      "tianyi_tyfza1_2p5g": f"{FXS_UI} {FTTR_UI}",
+                      "tianyi_tyfza1_4ge": f"{FXS_UI} {FTTR_UI}",
+                      "tianyi_tyfza1_2p5g_asic": f"{FXS_UI} {FTTR_UI}",
+                      "tianyi_tyfza1_4ge_asic": f"{FXS_UI} {FTTR_UI}",
+                  },
+              },
+          }
+
+          # ------------------------------------------------------------------
+          # 2. 解析用户输入与默认值 (默认: 双内核 + 全硬件)
+          # ------------------------------------------------------------------
+          if event_name == "schedule":
+              req_platform = (os.environ.get("SCHEDULE_PLATFORMS") or "all").strip().lower()
+              req_kernel = (os.environ.get("SCHEDULE_KERNELS") or "all").strip().lower()
+              publish_release = True
+              replace_release = False
+              allow_partial = False
+              raw_tag = ""
+              raw_custom_devices = ""
+          else:
+              req_platform = (os.environ.get("INPUT_PLATFORMS") or "all").strip().lower()
+              req_kernel = (os.environ.get("INPUT_KERNELS") or "all").strip().lower()
+              publish_release = os.environ.get("INPUT_PUBLISH_RELEASE", "true").lower() == "true"
+              replace_release = os.environ.get("INPUT_REPLACE_RELEASE", "false").lower() == "true"
+              allow_partial = os.environ.get("INPUT_ALLOW_PARTIAL", "false").lower() == "true"
+              raw_tag = (os.environ.get("INPUT_RELEASE_TAG") or "").strip()
+              raw_custom_devices = (os.environ.get("INPUT_CUSTOM_DEVICES") or "").strip()
+
+          platform_map = {
+              "all": ["an7581", "an7583", "rtl9617c"],
+              "airoha": ["an7581", "an7583"],
+              "an7581": ["an7581"],
+              "an7583": ["an7583"],
+              "rtl9617c": ["rtl9617c"],
+          }
+          if req_platform not in platform_map:
+              print(f"::error::Unsupported platforms value: {req_platform}", file=sys.stderr)
+              sys.exit(1)
+          selected_platforms = platform_map[req_platform]
+
+          kernel_map = {
+              "all": ["7.4", "6.18"],
+              "7.4": ["7.4"],
+              "6.18": ["6.18"],
+          }
+          if req_kernel not in kernel_map:
+              print(f"::error::Unsupported kernels value: {req_kernel}", file=sys.stderr)
+              sys.exit(1)
+          selected_kernels = kernel_map[req_kernel]
+
+          # 安全校验: 防止非法标签、软件包名或目录穿越路径
+          if raw_tag and not re.match(r'^[A-Za-z0-9._-]+$', raw_tag):
+              print(f"::error::Invalid release_tag '{raw_tag}'. Allowed chars: A-Za-z0-9._-", file=sys.stderr)
+              sys.exit(1)
+
+          extra_pkgs = (os.environ.get("INPUT_EXTRA_PACKAGES") or "").strip()
+          if extra_pkgs:
+              for tok in extra_pkgs.split():
+                  if not re.match(r'^-?[A-Za-z0-9][A-Za-z0-9._+-]*$', tok):
+                      print(f"::error::Invalid package token in extra_packages: {tok}", file=sys.stderr)
+                      sys.exit(1)
+
+          cfg_file = (os.environ.get("INPUT_CONFIG_FILE") or "").strip()
+          if cfg_file:
+              if cfg_file.startswith("/") or ".." in cfg_file.split("/"):
+                  print(f"::error::Invalid relative config_file path: {cfg_file}", file=sys.stderr)
+                  sys.exit(1)
+
+          # ------------------------------------------------------------------
+          # 3. 动态探测源码树精确内核版本与各 Target 支持的内核能力
+          # ------------------------------------------------------------------
+          def read_kernel_full_version(major_minor):
+              inc_file = os.path.join(src_dir, "include", f"kernel-{major_minor}")
+              if not os.path.isfile(inc_file):
+                  return major_minor
+              with open(inc_file, "r", encoding="utf-8", errors="ignore") as fh:
+                  txt = fh.read()
+              m = re.search(rf'LINUX_VERSION-{re.escape(major_minor)}\s*=\s*([^\s]+)', txt)
+              if m:
+                  suffix = m.group(1).strip()
+                  return f"{major_minor}{suffix}"
+              return major_minor
+
+          kernel_full_versions = {
+              "7.4": read_kernel_full_version("7.4"),
+              "6.18": read_kernel_full_version("6.18"),
+          }
+
+          def probe_target_kernels(target_name):
+              mk = os.path.join(src_dir, "target", "linux", target_name, "Makefile")
+              patchver = None
+              testing_ver = None
+              if os.path.isfile(mk):
+                  with open(mk, "r", encoding="utf-8", errors="ignore") as fh:
+                      txt = fh.read()
+                  m1 = re.search(r'^\s*KERNEL_PATCHVER\s*:?=\s*([0-9]+\.[0-9]+)', txt, re.M)
+                  m2 = re.search(r'^\s*KERNEL_TESTING_PATCHVER\s*:?=\s*([0-9]+\.[0-9]+)', txt, re.M)
+                  if m1:
+                      patchver = m1.group(1)
+                  if m2:
+                      testing_ver = m2.group(1)
+              return patchver, testing_ver
+
+          def discover_mk_devices(target_name, subtarget_name):
+              mk = os.path.join(src_dir, "target", "linux", target_name, "image", f"{subtarget_name}.mk")
+              found = set()
+              if os.path.isfile(mk):
+                  with open(mk, "r", encoding="utf-8", errors="ignore") as fh:
+                      txt = fh.read()
+                  for m in re.finditer(r'^\s*define\s+Device/([A-Za-z0-9._-]+)', txt, re.M):
+                      found.add(m.group(1))
+              return found
+
+          # ------------------------------------------------------------------
+          # 4. 解析自定义机型白名单并映射到对应平台
+          # ------------------------------------------------------------------
+          device_to_platform = {}
+          for p_key, p_info in PLATFORM_CATALOG.items():
+              for dev in p_info["devices"]:
+                  device_to_platform[dev] = p_key
+
+          mk_devices_by_platform = {
+              p_key: discover_mk_devices(p_info["target"], p_info["subtarget"])
+              for p_key, p_info in PLATFORM_CATALOG.items()
+          }
+
+          custom_list = [d for d in re.split(r'[\s,;]+', raw_custom_devices) if d]
+          platform_selected_devices = {}
+
+          if not custom_list:
+              for p_key in selected_platforms:
+                  platform_selected_devices[p_key] = list(PLATFORM_CATALOG[p_key]["devices"].keys())
+          else:
+              matched_by_platform = {p_key: [] for p_key in selected_platforms}
+              unknown = []
+              wrong_platform = []
+              for dev in custom_list:
+                  if not re.match(r'^[A-Za-z0-9._-]+$', dev):
+                      print(f"::error::Invalid device name syntax: {dev}", file=sys.stderr)
+                      sys.exit(1)
+                  owner = device_to_platform.get(dev)
+                  if owner is None:
+                      for p_key, mk_devs in mk_devices_by_platform.items():
+                          if dev in mk_devs:
+                              owner = p_key
+                              PLATFORM_CATALOG[p_key]["devices"][dev] = ""
+                              print(f"::notice::Dynamically recognized upstream device '{dev}' under platform '{p_key}'.")
+                              break
+                  if owner is None:
+                      unknown.append(dev)
+                  elif owner not in matched_by_platform:
+                      wrong_platform.append(f"{dev} (belongs to {owner})")
+                  else:
+                      if dev not in matched_by_platform[owner]:
+                          matched_by_platform[owner].append(dev)
+
+              if unknown:
+                  print(f"::error::Unknown device(s): {', '.join(unknown)}", file=sys.stderr)
+                  print("Valid built-in devices:", ", ".join(sorted(device_to_platform.keys())), file=sys.stderr)
+                  sys.exit(1)
+              if wrong_platform:
+                  print(
+                      f"::error::Device(s) do not belong to selected platforms ({req_platform}): "
+                      + ", ".join(wrong_platform),
+                      file=sys.stderr,
+                  )
+                  sys.exit(1)
+              for p_key, devs in matched_by_platform.items():
+                  if devs:
+                      platform_selected_devices[p_key] = devs
+
+          # ------------------------------------------------------------------
+          # 5. 生成能力感知动态矩阵 (自动裁剪源码树不支持的 (平台, 内核) 组合)
+          # ------------------------------------------------------------------
+          matrix_include = []
+          skipped_notes = []
+
+          for p_key, devs in platform_selected_devices.items():
+              p_info = PLATFORM_CATALOG[p_key]
+              patchver, testing_ver = probe_target_kernels(p_info["target"])
+
+              for k_ver in selected_kernels:
+                  if k_ver == patchver:
+                      use_testing = False
+                  elif k_ver == testing_ver:
+                      use_testing = True
+                  else:
+                      avail = "/".join([x for x in (patchver, testing_ver) if x]) or "unknown"
+                      msg = (
+                          f"{p_info['display_name']} x Linux {k_ver} 已自动跳过 "
+                          f"(源码树 target/linux/{p_info['target']} 仅声明内核: {avail})"
+                      )
+                      skipped_notes.append(msg)
+                      print(f"::notice::{msg}")
+                      continue
+
+                  k_tag = f"k{k_ver}"
+                  k_full = kernel_full_versions.get(k_ver, k_ver)
+                  dev_pkg_map = {d: p_info["devices"].get(d, "") for d in devs}
+
+                  matrix_include.append({
+                      "id": f"{p_key}-{k_tag}",
+                      "name": f"{p_info['display_name']} (Linux {k_full})",
+                      "platform": p_key,
+                      "family": p_info["family"],
+                      "target": p_info["target"],
+                      "subtarget": p_info["subtarget"],
+                      "kernel": k_ver,
+                      "kernel_tag": k_tag,
+                      "kernel_full": k_full,
+                      "kernel_cfg_symbol": f"CONFIG_LINUX_{k_ver.replace('.', '_')}",
+                      "use_testing_kernel": use_testing,
+                      "artifact": f"firmware-{p_key}-{k_tag}",
+                      "devices": " ".join(devs),
+                      "device_count": len(devs),
+                      "device_packages_json": json.dumps(dev_pkg_map, separators=(",", ":")),
+                  })
+
+          if not matrix_include:
+              print("::error::No valid (platform, kernel) combinations remain after probing the source tree!", file=sys.stderr)
+              for s in skipped_notes:
+                  print(f"  - {s}", file=sys.stderr)
+              sys.exit(1)
+
+          today = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%d")
+          run_num = os.environ["RUN_NUMBER"]
+          if raw_tag:
+              final_tag = raw_tag
+              is_auto_tag = "false"
+          else:
+              final_tag = f"v{today}-r{run_num}"
+              is_auto_tag = "true"
+
+          summary_lines = [
+              "### 🧭 OpenONU 构建规划与内核能力探测结果",
+              f"- **源码模式**: `{os.environ['SRC_MODE']}` | **分支/Ref**: `{os.environ['RESOLVED_REF']}` | **Commit**: `{os.environ['SRC_SHORT_SHA']}`",
+              f"- **触发方式**: `{event_name}` | **规划切片数**: `{len(matrix_include)}` | **目标标签**: `{final_tag}`",
+              "",
+              "| 切片 ID | 硬件平台 | 内核版本 | Testing 内核 | 机型数量 |",
+              "| --- | --- | --- | --- | --- |",
+          ]
+          for item in matrix_include:
+              summary_lines.append(
+                  f"| `{item['id']}` | {item['platform'].upper()} (`{item['target']}/{item['subtarget']}`) "
+                  f"| `Linux {item['kernel_full']}` | `{item['use_testing_kernel']}` | `{item['device_count']}` |"
+              )
+          if skipped_notes:
+              summary_lines.append("")
+              summary_lines.append("> **自动剪枝提示 (不浪费算力 / 不产生错误标号固件):**")
+              for s in skipped_notes:
+                  summary_lines.append(f"> - {s}")
+
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as fh:
+              fh.write("\n".join(summary_lines) + "\n")
+
+          set_out("should_run", "true")
+          set_out("source_mode", os.environ["SRC_MODE"])
+          set_out("resolved_ref", os.environ["RESOLVED_REF"])
+          set_out("source_sha", os.environ["SRC_SHA"])
+          set_out("source_short_sha", os.environ["SRC_SHORT_SHA"])
+          set_out("matrix", json.dumps({"include": matrix_include}, separators=(",", ":")))
+          set_out("matrix_count", str(len(matrix_include)))
+          set_out("skipped_summary", "\n".join(skipped_notes))
+          set_out("kernel_versions_json", json.dumps(kernel_full_versions, separators=(",", ":")))
+          set_out("publish_release", "true" if publish_release else "false")
+          set_out("release_tag", final_tag)
+          set_out("replace_release", "true" if replace_release else "false")
+          set_out("allow_partial_release", "true" if allow_partial else "false")
+          set_out("is_auto_tag", is_auto_tag)
+          PY
+
+  # ============================================================================
+  # STAGE 2: 动态并行编译矩阵 (每 (平台, 内核) 切片独立 Runner、隔离磁盘与超时)
+  # ============================================================================
+  build:
+    name: Build ${{ matrix.name }}
+    needs: prepare
+    if: needs.prepare.outputs.should_run == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 330
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJson(needs.prepare.outputs.matrix) }}
+
+    steps:
+      - name: Free disk space on runner
+        run: |
+          df -h
+          sudo rm -rf \
+            /usr/share/dotnet \
+            /opt/ghc \
+            /usr/local/lib/android \
+            /usr/local/share/boost \
+            /opt/hostedtoolcache/CodeQL \
+            /usr/local/share/powershell \
+            /usr/local/share/chromium
+          sudo docker image prune --all --force || true
+          df -h
+
+      - name: Checkout workflow repository
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 1
+
+      - name: Prepare OpenONU source tree (pinned to planned SHA)
+        id: prep_source
+        env:
+          SOURCE_MODE: ${{ needs.prepare.outputs.source_mode }}
+          SOURCE_SHA: ${{ needs.prepare.outputs.source_sha }}
+          RESOLVED_REF: ${{ needs.prepare.outputs.resolved_ref }}
+        run: |
+          set -euo pipefail
+          if [ "$SOURCE_MODE" = "local" ]; then
+            BUILD_DIR="$GITHUB_WORKSPACE"
+          else
+            BUILD_DIR="$GITHUB_WORKSPACE/openwrt_src"
+            git init "$BUILD_DIR"
+            git -C "$BUILD_DIR" remote add origin "https://github.com/${UPSTREAM_REPO}.git"
+            git -C "$BUILD_DIR" fetch --depth 1 origin "$SOURCE_SHA" || git -C "$BUILD_DIR" fetch --depth 1 origin "$RESOLVED_REF"
+            git -C "$BUILD_DIR" checkout --detach FETCH_HEAD
+          fi
+          ACTUAL_SHA="$(git -C "$BUILD_DIR" rev-parse HEAD)"
+          echo "Using BUILD_DIR=$BUILD_DIR (SHA: $ACTUAL_SHA)"
+
+          # 计算统一缓存指纹 (兼容 Fork 与 Standalone 双模式)
+          DL_HASH="$(cat "$BUILD_DIR/feeds.conf.default" "$BUILD_DIR"/configs/*.config 2>/dev/null | sha256sum | cut -c1-16)"
+          echo "build_dir=$BUILD_DIR" >> "$GITHUB_OUTPUT"
+          echo "dl_hash=$DL_HASH" >> "$GITHUB_OUTPUT"
+
+          mkdir -p "$GITHUB_WORKSPACE/.cache/dl" "$GITHUB_WORKSPACE/.cache/ccache" "$GITHUB_WORKSPACE/build_logs"
+          rm -rf "$BUILD_DIR/dl"
+          ln -s "$GITHUB_WORKSPACE/.cache/dl" "$BUILD_DIR/dl"
+
+      - name: Restore shared dl/ source cache
+        if: env.ENABLE_DL_CACHE == 'true'
+        uses: actions/cache@v5
+        with:
+          path: ${{ github.workspace }}/.cache/dl
+          key: openonu-dl-v1-${{ steps.prep_source.outputs.dl_hash }}
+          restore-keys: |
+            openonu-dl-v1-
+
+      - name: Restore optional ccache (capped at CCACHE_MAXSIZE)
+        if: inputs.enable_ccache == true
+        uses: actions/cache@v5
+        with:
+          path: ${{ github.workspace }}/.cache/ccache
+          key: openonu-ccache-${{ matrix.id }}-${{ steps.prep_source.outputs.dl_hash }}-${{ github.run_id }}
+          restore-keys: |
+            openonu-ccache-${{ matrix.id }}-${{ steps.prep_source.outputs.dl_hash }}-
+            openonu-ccache-${{ matrix.id }}-
+
+      - name: Install build dependencies (OpenWrt + Clang/LLVM/LLD + BTF + Rust)
+        env:
+          FAMILY: ${{ matrix.family }}
+          ENABLE_CCACHE: ${{ inputs.enable_ccache }}
+        run: |
+          set -euo pipefail
+          APT_PKGS=(
+            build-essential clang llvm lld dwarves flex bison g++ gawk gettext git
+            libncurses-dev libssl-dev libelf-dev libdw-dev libzstd-dev zlib1g-dev
+            python3-dev python3-setuptools python3-pyelftools swig rsync unzip
+            wget curl file time xsltproc zstd xz-utils cmake ninja-build pkg-config
+            cpio bc kmod libgnutls28-dev uuid-dev
+          )
+          if [ "$ENABLE_CCACHE" = "true" ]; then
+            APT_PKGS+=(ccache)
+          fi
+          sudo apt-get update
+          sudo apt-get install -y "${APT_PKGS[@]}"
+          clang --version
+          ld.lld --version
+          pahole --version || true
+          if [ "$FAMILY" = "rtl9617c" ] && command -v rustup >/dev/null 2>&1; then
+            rustup target add aarch64-unknown-linux-musl
+          fi
+          if [ "$ENABLE_CCACHE" = "true" ]; then
+            ccache --set-config=cache_dir="$GITHUB_WORKSPACE/.cache/ccache"
+            ccache --set-config=max_size="$CCACHE_MAXSIZE"
+            ccache -z || true
+          fi
+
+      - name: Update, patch, and install feeds
+        working-directory: ${{ steps.prep_source.outputs.build_dir }}
+        run: |
+          set -euo pipefail
+          ./scripts/feeds update -a
+          if [ -f "scripts/patch-feeds.py" ]; then
+            python3 scripts/patch-feeds.py --strict
+          fi
+          ./scripts/feeds update -i
+          ./scripts/feeds install -a
+          # Prevent rust/host bootstrap panic when CI=true on GitHub Actions
+          if [ -f feeds/packages/lang/rust/Makefile ]; then
+            sed -i 's/download-ci-llvm=true/download-ci-llvm=if-unchanged/g' feeds/packages/lang/rust/Makefile
+          fi
+
+      - name: Configure target, kernel, devices, and hard assertions
+        working-directory: ${{ steps.prep_source.outputs.build_dir }}
+        env:
+          MATRIX_ID: ${{ matrix.id }}
+          MATRIX_FAMILY: ${{ matrix.family }}
+          MATRIX_TARGET: ${{ matrix.target }}
+          MATRIX_SUBTARGET: ${{ matrix.subtarget }}
+          MATRIX_KERNEL: ${{ matrix.kernel }}
+          MATRIX_KERNEL_SYMBOL: ${{ matrix.kernel_cfg_symbol }}
+          USE_TESTING_KERNEL: ${{ matrix.use_testing_kernel }}
+          MATRIX_DEVICES: ${{ matrix.devices }}
+          DEVICE_PACKAGES_JSON: ${{ matrix.device_packages_json }}
+          INPUT_CONFIG_FILE: ${{ inputs.config_file }}
+          INPUT_EXTRA_PACKAGES: ${{ inputs.extra_packages }}
+          ENABLE_CCACHE: ${{ inputs.enable_ccache }}
+        run: |
+          set -euo pipefail
+
+          # 1. Airoha 平台: 跳过 U-Boot ARTIFACTS 构建 (与原 OpenONU CI 保持一致)
+          if [ "$MATRIX_FAMILY" = "airoha" ]; then
+            sed -i '/^[[:space:]]*ARTIFACT\//d; /^[[:space:]]*ARTIFACTS[[:space:]]*:=/d' \
+              "target/linux/airoha/image/${MATRIX_SUBTARGET}.mk"
+          fi
+
+          # 2. 生成多机型 + 每机型独立 RootFS 的基础 .config
+          python3 - << 'PY'
+          import json, os, sys
+
+          family = os.environ["MATRIX_FAMILY"]
+          target = os.environ["MATRIX_TARGET"]
+          subtarget = os.environ["MATRIX_SUBTARGET"]
+          kernel = os.environ["MATRIX_KERNEL"]
+          use_testing = os.environ["USE_TESTING_KERNEL"].lower() == "true"
+          devices = os.environ["MATRIX_DEVICES"].split()
+          dev_pkgs = json.loads(os.environ["DEVICE_PACKAGES_JSON"])
+          cfg_file = os.environ.get("INPUT_CONFIG_FILE", "").strip()
+          extra_pkgs = os.environ.get("INPUT_EXTRA_PACKAGES", "").strip()
+          enable_ccache = os.environ.get("ENABLE_CCACHE", "false").lower() == "true"
+          ws = os.environ["GITHUB_WORKSPACE"]
+
+          lines = [
+              f"CONFIG_TARGET_{target}=y",
+              f"CONFIG_TARGET_{target}_{subtarget}=y",
+              "CONFIG_TARGET_MULTI_PROFILE=y",
+              "CONFIG_TARGET_PER_DEVICE_ROOTFS=y",
+              "CONFIG_TARGET_ROOTFS_INITRAMFS=y",
+              "CONFIG_TARGET_ROOTFS_SQUASHFS=y",
+          ]
+          for dev in devices:
+              pkgs = dev_pkgs.get(dev, "")
+              lines.append(f"CONFIG_TARGET_DEVICE_{target}_{subtarget}_DEVICE_{dev}=y")
+              lines.append(f'CONFIG_TARGET_DEVICE_PACKAGES_{target}_{subtarget}_DEVICE_{dev}="{pkgs}"')
+
+          def append_file(path):
+              with open(path, "r", encoding="utf-8") as fh:
+                  lines.append(f"# --- Included from {path} ---")
+                  lines.extend(fh.read().splitlines())
+
+          if family == "airoha":
+              append_file("configs/common.config")
+              k_cfg = f"configs/kernel-{kernel}.config"
+              if os.path.isfile(k_cfg):
+                  append_file(k_cfg)
+              elif kernel == "7.4":
+                  print(f"::error::Missing required config fragment: {k_cfg}", file=sys.stderr)
+                  sys.exit(1)
+              # 明确锁定 CONFIG_TESTING_KERNEL，防止 common.config 残留值污染 6.18 LTS
+              if use_testing:
+                  lines.append("CONFIG_TESTING_KERNEL=y")
+              else:
+                  lines.append("# CONFIG_TESTING_KERNEL is not set")
+          elif family == "rtl9617c":
+              append_file("configs/rtl9617c.config")
+              k_cfg = f"configs/rtl9617c-kernel-{kernel}.config"
+              if os.path.isfile(k_cfg):
+                  append_file(k_cfg)
+              if use_testing:
+                  lines.append("CONFIG_TESTING_KERNEL=y")
+              else:
+                  lines.append("# CONFIG_TESTING_KERNEL is not set")
+          else:
+              print(f"::error::Unknown platform family: {family}", file=sys.stderr)
+              sys.exit(1)
+
+          # 可选: 附加用户自定义 config_file (参考 PonWRT-TYFZA1)
+          if cfg_file:
+              candidates = [os.path.join(ws, cfg_file), cfg_file]
+              chosen = next((p for p in candidates if os.path.isfile(p)), None)
+              if not chosen:
+                  print(f"::error::Specified config_file not found: {cfg_file}", file=sys.stderr)
+                  sys.exit(1)
+              print(f"Merging user custom config_file: {chosen}")
+              append_file(chosen)
+
+          # 可选: 额外软件包 (+安装 / -禁用)
+          if extra_pkgs:
+              lines.append("# --- User extra_packages ---")
+              for tok in extra_pkgs.split():
+                  if tok.startswith("-"):
+                      pkg = tok[1:]
+                      lines.append(f"# CONFIG_PACKAGE_{pkg} is not set")
+                  else:
+                      lines.append(f"CONFIG_PACKAGE_{tok}=y")
+
+          if enable_ccache:
+              lines.append("CONFIG_CCACHE=y")
+
+          with open(".config", "w", encoding="utf-8") as fh:
+              fh.write("\n".join(lines) + "\n")
+          PY
+
+          make defconfig
+
+          # 3. Airoha 平台: 禁用 uboot-airoha / TFA，但保留 uboot-envtools
+          if [ "$MATRIX_FAMILY" = "airoha" ]; then
+            sed -i -E 's/^(CONFIG_PACKAGE_(uboot-airoha|arm-trusted-firmware|trusted-firmware-a)[^=]*)=.*/# \1 is not set/' .config
+            make defconfig
+          fi
+
+          # 4. 前置硬断言 (编译前秒级拦截配置错误)
+          assert_cfg() {
+            grep -q "^$1$" .config || {
+              echo "::error::MISSING REQUIRED CONFIG: $1"
+              grep "${1%%=*}" .config || true
+              exit 1
+            }
+          }
+          assert_not_set() {
+            grep -q "^# $1 is not set$" .config || ! grep -q "^$1=" .config || {
+              echo "::error::UNEXPECTED ENABLED CONFIG: $1"
+              grep "$1" .config || true
+              exit 1
+            }
+          }
+
+          assert_cfg "CONFIG_TARGET_${MATRIX_TARGET}_${MATRIX_SUBTARGET}=y"
+          assert_cfg "CONFIG_TARGET_MULTI_PROFILE=y"
+          assert_cfg "CONFIG_TARGET_PER_DEVICE_ROOTFS=y"
+          assert_cfg "${MATRIX_KERNEL_SYMBOL}=y"
+
+          if [ "$USE_TESTING_KERNEL" = "true" ]; then
+            assert_cfg "CONFIG_TESTING_KERNEL=y"
+          else
+            assert_not_set "CONFIG_TESTING_KERNEL"
+          fi
+
+          for dev in $MATRIX_DEVICES; do
+            assert_cfg "CONFIG_TARGET_DEVICE_${MATRIX_TARGET}_${MATRIX_SUBTARGET}_DEVICE_${dev}=y"
+          done
+
+          if [ "$MATRIX_FAMILY" = "rtl9617c" ]; then
+            assert_cfg 'CONFIG_TARGET_INITRAMFS_COMPRESSION_XZ=y'
+            assert_cfg 'CONFIG_TARGET_SQUASHFS_BLOCK_SIZE=1024'
+            assert_not_set 'CONFIG_KERNEL_DEBUG_INFO'
+            assert_not_set 'CONFIG_KERNEL_DEBUG_INFO_BTF'
+            assert_not_set 'CONFIG_PACKAGE_dae'
+            assert_cfg 'CONFIG_PACKAGE_rtl9617c-pon-control=y'
+            assert_cfg 'CONFIG_PACKAGE_rtl9617c-pe-offload=y'
+            assert_cfg 'CONFIG_PACKAGE_kmod-rtl9617c-dpi=y'
+            assert_cfg 'CONFIG_PACKAGE_luci-app-rtl9617c-client-stats=y'
+            assert_cfg 'CONFIG_PACKAGE_luci-app-rtl9617c-fxs=m'
+            assert_cfg 'CONFIG_PACKAGE_openwrt-fttr=m'
+            assert_cfg 'CONFIG_PACKAGE_luci-app-fttr=m'
+            assert_cfg 'CONFIG_FTTR_PLATFORM_TIANYI_TYFZA1=y'
+          fi
+
+          # 保存精简配置差异用于审计追溯
+          ./scripts/diffconfig.sh > "$GITHUB_WORKSPACE/build_logs/${MATRIX_ID}.diffconfig" || cp .config "$GITHUB_WORKSPACE/build_logs/${MATRIX_ID}.config"
+
+          echo "=== Verified enabled profiles (${MATRIX_ID}) ==="
+          grep "^CONFIG_TARGET_DEVICE_${MATRIX_TARGET}_${MATRIX_SUBTARGET}_DEVICE_.*=y$" .config
+          echo "=== Verified kernel & key options ==="
+          grep -E '^(CONFIG_LINUX_|CONFIG_TESTING_KERNEL|CONFIG_BPF_TOOLCHAIN|CONFIG_KERNEL_DEBUG_INFO|CONFIG_PACKAGE_dae=|CONFIG_PACKAGE_rtl9617c-|CONFIG_PACKAGE_openwrt-fttr|CONFIG_PACKAGE_samba4-server=|CONFIG_PACKAGE_tailscale=|CONFIG_PACKAGE_uboot|CONFIG_PACKAGE_.*trusted-firmware)' .config || true
+
+      - name: Download source packages
+        working-directory: ${{ steps.prep_source.outputs.build_dir }}
+        run: |
+          set -euo pipefail
+          make download -j8 || make download -j1 V=s
+          find dl/ -size -1024c -type f -exec ls -l {} \; || true
+
+      - name: Compile firmware (${{ matrix.name }})
+        working-directory: ${{ steps.prep_source.outputs.build_dir }}
+        env:
+          MATRIX_ID: ${{ matrix.id }}
+          ENABLE_CCACHE: ${{ inputs.enable_ccache }}
+          CCACHE_DIR: ${{ github.workspace }}/.cache/ccache
+          CCACHE_MAXSIZE: ${{ env.CCACHE_MAXSIZE }}
+        run: |
+          set -euo pipefail
+          LOG_DIR="$GITHUB_WORKSPACE/build_logs"
+          if ! env -u CI -u GITHUB_ACTIONS make -j"$(nproc)"; then
+            echo "::warning::Parallel build failed; retrying with -j1 V=s to capture exact error..."
+            env -u CI -u GITHUB_ACTIONS make -j1 V=s 2>&1 | tee "$LOG_DIR/${MATRIX_ID}-error.log"
+          fi
+          if [ "$ENABLE_CCACHE" = "true" ] && command -v ccache >/dev/null 2>&1; then
+            ccache -s || true
+          fi
+          df -h
+
+      - name: Collect, tag, and verify .itb firmware images
+        working-directory: ${{ steps.prep_source.outputs.build_dir }}
+        env:
+          MATRIX_ID: ${{ matrix.id }}
+          MATRIX_FAMILY: ${{ matrix.family }}
+          MATRIX_TARGET: ${{ matrix.target }}
+          MATRIX_SUBTARGET: ${{ matrix.subtarget }}
+          MATRIX_KERNEL_TAG: ${{ matrix.kernel_tag }}
+          MATRIX_KERNEL_FULL: ${{ matrix.kernel_full }}
+          EXPECTED_DEVICE_COUNT: ${{ matrix.device_count }}
+        run: |
+          set -euo pipefail
+          OUT_DIR="$GITHUB_WORKSPACE/release_out"
+          BIN_DIR="bin/targets/${MATRIX_TARGET}/${MATRIX_SUBTARGET}"
+          rm -rf "$OUT_DIR"
+          mkdir -p "$OUT_DIR"
+
+          # 为每个 .itb 注入内核标识 (如 openwrt-k7.4-... / openwrt-k6.18-...) 彻底杜绝双内核归档同名覆盖
+          FOUND=0
+          while IFS= read -r -d '' src_file; do
+            base="$(basename "$src_file")"
+            case "$base" in
+              *"-${MATRIX_KERNEL_TAG}-"*|*"_${MATRIX_KERNEL_TAG}_"*)
+                dst_name="$base"
+                ;;
+              openwrt-*)
+                dst_name="openwrt-${MATRIX_KERNEL_TAG}-${base#openwrt-}"
+                ;;
+              *)
+                dst_name="${MATRIX_KERNEL_TAG}-${base}"
+                ;;
+            esac
+            if [ -e "$OUT_DIR/$dst_name" ]; then
+              echo "::error::Filename collision detected: $dst_name"
+              exit 1
+            fi
+            cp -v "$src_file" "$OUT_DIR/$dst_name"
+            FOUND=$((FOUND + 1))
+          done < <(find "$BIN_DIR" -maxdepth 1 -type f -name '*.itb' -print0 | sort -z)
+
+          ls -lh "$OUT_DIR/"
+          test "$FOUND" -gt 0
+
+          # 校验每款机型均生成 sysupgrade 与 initramfs-recovery 镜像 (支持任意自定义机型子集，修复原写死 10 台 BUG)
+          SYS_COUNT="$(find "$OUT_DIR" -maxdepth 1 -type f -name '*-sysupgrade.itb' | wc -l | tr -d ' ')"
+          INIT_COUNT="$(find "$OUT_DIR" -maxdepth 1 -type f -name '*-initramfs*.itb' | wc -l | tr -d ' ')"
+          echo "Expected devices: $EXPECTED_DEVICE_COUNT | Built sysupgrade: $SYS_COUNT | Built initramfs: $INIT_COUNT"
+          test "$SYS_COUNT" -ge "$EXPECTED_DEVICE_COUNT"
+
+          # RTL9617C 专属硬件安全门禁 (动态适配任意机型子集，无硬编码样本依赖)
+          if [ "$MATRIX_FAMILY" = "rtl9617c" ]; then
+            test "$SYS_COUNT" -eq "$EXPECTED_DEVICE_COUNT"
+            test "$INIT_COUNT" -eq "$EXPECTED_DEVICE_COUNT"
+            OUT_DIR="$OUT_DIR" python3 - << 'PY'
+          import glob, gzip, os, struct
+
+          out_dir = os.environ["OUT_DIR"]
+          MAX_ITB = 48 * 1024 * 1024
+          MAX_KERNEL = 16 * 1024 * 1024
+
+          all_itbs = sorted(glob.glob(os.path.join(out_dir, "*.itb")))
+          assert all_itbs, "No .itb files found for RTL9617C gate!"
+          for p in all_itbs:
+              sz = os.path.getsize(p)
+              print(f"  [GATE] {os.path.basename(p)}: {sz/1048576:.2f} MiB")
+              assert sz < MAX_ITB, f"IMAGE TOO LARGE FOR RTL9617C U-BOOT (>=48 MiB): {p} ({sz} bytes)"
+
+          sysupgrades = sorted(glob.glob(os.path.join(out_dir, "*-squashfs-sysupgrade.itb")))
+          assert sysupgrades, "No *-squashfs-sysupgrade.itb found for kernel inspection!"
+          sample = sysupgrades[0]
+          print(f"  [GATE] Inspecting FIT kernel Image from: {os.path.basename(sample)}")
+
+          with open(sample, "rb") as fh:
+              d = fh.read()
+          magic, totalsize, off_s, off_str, _, _, _, _, _, sz_s = struct.unpack(">10I", d[:40])
+          assert magic == 0xd00dfeed, "Invalid FDT/FIT magic!"
+          def gs(o): return d[off_str+o:d.index(b"\x00", off_str+o)].decode()
+          pos = off_s; stk = []; kpos = ksz = None
+          while pos < off_s + sz_s:
+              t = struct.unpack(">I", d[pos:pos+4])[0]; pos += 4
+              if t == 1:
+                  e = d.index(b"\x00", pos); stk.append(d[pos:e].decode()); pos = (e+4)&~3
+              elif t == 2:
+                  stk.pop()
+              elif t == 3:
+                  pl, no = struct.unpack(">II", d[pos:pos+8]); pos += 8; v = d[pos:pos+pl]; pos = (pos+pl+3)&~3
+                  pn = gs(no)
+                  if stk[-1:] == ["kernel-1"]:
+                      if pn == "data-position": kpos = struct.unpack(">I", v)[0]
+                      elif pn == "data-size": ksz = struct.unpack(">I", v)[0]
+              elif t == 9:
+                  break
+          assert kpos and ksz, "Could not locate kernel-1 data-position/data-size in FIT!"
+          raw = gzip.decompress(d[kpos:kpos+ksz])
+          _, img_sz, _ = struct.unpack("<QQQ", raw[8:32])
+          print(f"  [GATE] Uncompressed Image: {len(raw)/1048576:.2f} MiB, ARM64 image_size: {img_sz/1048576:.2f} MiB (end=0x{0x08000000+img_sz:08x})")
+          assert len(raw) < MAX_KERNEL and img_sz < MAX_KERNEL, f"Kernel Image exceeds 16 MiB (0x09000000) limit: {img_sz}"
+          for sym in [
+              b"realtek,taurus-pinctrl", b"pinctrl-taurus", b"realtek,taurus-peri-ictl",
+              b"realtek,taurus-gpio", b"realtek,taurus-qspi", b"RTL9617C Quad GPHY",
+              b"vpatch", b"RTL8221B", b"fitblk"
+          ]:
+              assert sym in raw, f"CRITICAL DRIVER MISSING FROM KERNEL IMAGE: {sym}"
+          print("ALL RTL9617C BINARY & U-BOOT WINDOW GATES PASSED!")
+          PY
+          fi
+
+          # 生成本切片元数据清单供 Release 汇总使用
+          OUT_DIR="$OUT_DIR" python3 - << 'PY'
+          import glob, hashlib, json, os
+          out_dir = os.environ["OUT_DIR"]
+          files = []
+          for p in sorted(glob.glob(os.path.join(out_dir, "*.itb"))):
+              h = hashlib.sha256()
+              with open(p, "rb") as fh:
+                  for chunk in iter(lambda: fh.read(1048576), b""):
+                      h.update(chunk)
+              files.append({
+                  "filename": os.path.basename(p),
+                  "size_bytes": os.path.getsize(p),
+                  "sha256": h.hexdigest(),
+              })
+          meta = {
+              "id": os.environ["MATRIX_ID"],
+              "family": os.environ["MATRIX_FAMILY"],
+              "target": os.environ["MATRIX_TARGET"],
+              "subtarget": os.environ["MATRIX_SUBTARGET"],
+              "kernel_tag": os.environ["MATRIX_KERNEL_TAG"],
+              "kernel_full": os.environ["MATRIX_KERNEL_FULL"],
+              "file_count": len(files),
+              "files": files,
+          }
+          with open(os.path.join(out_dir, f"slice-{os.environ['MATRIX_ID']}.json"), "w", encoding="utf-8") as fh:
+              json.dump(meta, fh, indent=2)
+          PY
+
+      - name: Upload .itb firmware & slice manifest artifacts
+        uses: actions/upload-artifact@v6
+        with:
+          name: ${{ matrix.artifact }}
+          path: |
+            ${{ github.workspace }}/release_out/*.itb
+            ${{ github.workspace }}/release_out/slice-*.json
+          retention-days: ${{ env.ARTIFACT_RETENTION_DAYS }}
+          if-no-files-found: error
+
+      - name: Upload build logs & diffconfig
+        if: failure() || inputs.upload_build_logs == true
+        uses: actions/upload-artifact@v6
+        with:
+          name: build-logs-${{ matrix.id }}
+          path: ${{ github.workspace }}/build_logs/*
+          retention-days: ${{ env.ARTIFACT_RETENTION_DAYS }}
+          if-no-files-found: ignore
+
+  # ============================================================================
+  # STAGE 3: 汇聚校验、原子 Draft-Then-Publish 发布与旧版本留存清理
+  # ============================================================================
+  release:
+    name: Aggregate, Verify & Publish GitHub Release
+    needs: [prepare, build]
+    if: always() && needs.prepare.outputs.should_run == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions:
+      contents: write
+
+    steps:
+      - name: Evaluate build outcome & partial-release policy
+        id: eval
+        env:
+          BUILD_RESULT: ${{ needs.build.result }}
+          PUBLISH_RELEASE: ${{ needs.prepare.outputs.publish_release }}
+          ALLOW_PARTIAL: ${{ needs.prepare.outputs.allow_partial_release }}
+        run: |
+          set -euo pipefail
+          echo "Build job result: $BUILD_RESULT"
+          if [ "$BUILD_RESULT" = "cancelled" ]; then
+            echo "can_publish=false" >> "$GITHUB_OUTPUT"
+            echo "is_partial=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          if [ "$BUILD_RESULT" = "success" ]; then
+            echo "is_partial=false" >> "$GITHUB_OUTPUT"
+            echo "can_publish=$PUBLISH_RELEASE" >> "$GITHUB_OUTPUT"
+          else
+            if [ "$ALLOW_PARTIAL" = "true" ] && [ "$PUBLISH_RELEASE" = "true" ]; then
+              echo "::warning::Build matrix partially failed; proceeding with [PARTIAL] release per allow_partial_release=true."
+              echo "is_partial=true" >> "$GITHUB_OUTPUT"
+              echo "can_publish=true" >> "$GITHUB_OUTPUT"
+            else
+              echo "::error::Build matrix did not fully succeed (result=$BUILD_RESULT). Release aborted to avoid publishing incomplete firmware; succeeded slices remain available in Workflow Artifacts."
+              echo "is_partial=true" >> "$GITHUB_OUTPUT"
+              echo "can_publish=false" >> "$GITHUB_OUTPUT"
+              exit 1
+            fi
+          fi
+
+      - name: Download all succeeded firmware artifacts
+        if: steps.eval.outputs.can_publish == 'true'
+        uses: actions/download-artifact@v6
+        with:
+          pattern: firmware-*
+          path: release_staging
+          merge-multiple: false
+
+      - name: Flatten with zero-collision check, generate SHA256SUMS & Release Notes
+        if: steps.eval.outputs.can_publish == 'true'
+        id: package
+        env:
+          IS_PARTIAL: ${{ steps.eval.outputs.is_partial }}
+          RELEASE_TAG: ${{ needs.prepare.outputs.release_tag }}
+          SOURCE_SHA: ${{ needs.prepare.outputs.source_sha }}
+          SOURCE_SHORT_SHA: ${{ needs.prepare.outputs.source_short_sha }}
+          RESOLVED_REF: ${{ needs.prepare.outputs.resolved_ref }}
+          EXPECTED_SLICES: ${{ needs.prepare.outputs.matrix_count }}
+          SKIPPED_SUMMARY: ${{ needs.prepare.outputs.skipped_summary }}
+          MATRIX_JSON: ${{ needs.prepare.outputs.matrix }}
+        run: |
+          python3 - << 'PY'
+          import datetime, hashlib, json, os, shutil, sys
+
+          staging = "release_staging"
+          assets_dir = "release_assets"
+          os.makedirs(assets_dir, exist_ok=True)
+
+          # 1. 零碰撞归集所有 .itb 与 slice 清单
+          slice_metas = []
+          itb_files = []
+          for root, _, files in os.walk(staging):
+              for fn in sorted(files):
+                  src = os.path.join(root, fn)
+                  if fn.endswith(".itb"):
+                      dst = os.path.join(assets_dir, fn)
+                      if os.path.exists(dst):
+                          print(f"::error::Release asset collision detected: {fn}", file=sys.stderr)
+                          sys.exit(1)
+                      shutil.copy2(src, dst)
+                      itb_files.append(fn)
+                  elif fn.startswith("slice-") and fn.endswith(".json"):
+                      with open(src, "r", encoding="utf-8") as fh:
+                          slice_metas.append(json.load(fh))
+
+          if not itb_files:
+              print("::error::No .itb firmware files were downloaded; aborting release.", file=sys.stderr)
+              sys.exit(1)
+
+          itb_files.sort()
+          slice_metas.sort(key=lambda x: x["id"])
+
+          # 2. 生成全局 SHA256SUMS.txt
+          sum_lines = []
+          for fn in itb_files:
+              p = os.path.join(assets_dir, fn)
+              h = hashlib.sha256()
+              with open(p, "rb") as fh:
+                  for chunk in iter(lambda: fh.read(1048576), b""):
+                      h.update(chunk)
+              sum_lines.append(f"{h.hexdigest()}  {fn}")
+          with open(os.path.join(assets_dir, "SHA256SUMS.txt"), "w", encoding="utf-8") as fh:
+              fh.write("\n".join(sum_lines) + "\n")
+
+          # 3. 生成机器可读全局构建清单 build-manifest.json
+          planned = json.loads(os.environ["MATRIX_JSON"])["include"]
+          built_ids = {m["id"] for m in slice_metas}
+          missing_ids = [p["id"] for p in planned if p["id"] not in built_ids]
+
+          manifest = {
+              "tag": os.environ["RELEASE_TAG"],
+              "built_at_utc": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+              "source_repo": os.environ["UPSTREAM_REPO"],
+              "source_ref": os.environ["RESOLVED_REF"],
+              "source_sha": os.environ["SOURCE_SHA"],
+              "is_partial": os.environ["IS_PARTIAL"] == "true" or bool(missing_ids),
+              "expected_slices": int(os.environ["EXPECTED_SLICES"]),
+              "completed_slices": len(slice_metas),
+              "missing_slices": missing_ids,
+              "total_itb_files": len(itb_files),
+              "slices": slice_metas,
+          }
+          with open(os.path.join(assets_dir, "build-manifest.json"), "w", encoding="utf-8") as fh:
+              json.dump(manifest, fh, indent=2, ensure_ascii=False)
+
+          # 4. 生成结构化 Release Notes
+          date_str = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d")
+          partial_prefix = "[PARTIAL] " if manifest["is_partial"] else ""
+          title = f"{partial_prefix}OpenONU Multi-Platform Dual-Kernel Fleet ({date_str}) [{os.environ['SOURCE_SHORT_SHA']}]"
+
+          notes = [
+              "### OpenONU Unified Firmware Build Summary",
+              f"- **Upstream Source**: `{os.environ['UPSTREAM_REPO']}` @ `{os.environ['RESOLVED_REF']}` (`{os.environ['SOURCE_SHORT_SHA']}`)",
+              f"- **Completed Slices**: `{len(slice_metas)} / {os.environ['EXPECTED_SLICES']}` | **Total `.itb` Images**: `{len(itb_files)}`",
+              "- **Filename Convention**: `openwrt-k<kernel>-<target>-<subtarget>-<device>-*.itb` (内核标签防混淆)",
+              "",
+          ]
+          if manifest["is_partial"]:
+              notes.extend([
+                  "> ⚠️ **PARTIAL RELEASE WARNING**: 本次构建存在未完成切片："
+                  + (", ".join(f"`{x}`" for x in missing_ids) if missing_ids else "详见 Actions 运行日志")
+                  + "。已归档资产均已通过独立校验与门禁。",
+                  "",
+              ])
+
+          notes.extend([
+              "### Build Matrix Breakdown",
+              "| Slice | Target / Subtarget | Kernel | Images (`.itb`) |",
+              "| --- | --- | --- | --- |",
+          ])
+          for m in slice_metas:
+              notes.append(f"| `{m['id']}` | `{m['target']}/{m['subtarget']}` | `Linux {m['kernel_full']}` | `{m['file_count']}` |")
+
+          skipped = os.environ.get("SKIPPED_SUMMARY", "").strip()
+          if skipped:
+              notes.append("")
+              notes.append("### Dual-Kernel Capability Notes")
+              for line in skipped.splitlines():
+                  notes.append(f"- {line}")
+
+          notes.extend([
+              "",
+              "### Platform Highlights & Flashing Reminders",
+              "- **Airoha AN7581 / AN7583 (`k7.4` & `k6.18` LTS)**: UBI FIT `.itb` (`sysupgrade.itb` & `initramfs-recovery.itb`, U-Boot 跳过), PON Stack, DAE eBPF/BTF, FullCone NAT, USB 3.0 + Samba 4, WireGuard, Tailscale, OpenONU LuCI 中文主题。",
+              "- **Realtek RTL9617C (`k7.4`)**: FIT `.itb` 已通过 `< 48 MiB` U-Boot 内存窗口与 `< 16 MiB` 未压缩内核 + Taurus 核心驱动门禁；内置 10G EPON/XG(S)-PON、双 PE 硬件加速、AX3000 WFO、按机型隔离的 ARM64 FXS / TYFZA1 FTTR 套件。",
+              "- **刷机必读**:",
+              "  1. 刷机前请务必完整备份原厂校准分区 (`factory` / `bosa` / `ri` / `reservearea` / 整片 NAND) 并核对 `SHA256SUMS.txt`。",
+              "  2. 跨发行版或从 `opkg` 迁移至 OpenONU (`apk`) 时请使用不保留配置升级 (`sysupgrade -n <image.itb>`)。",
+              "  3. RTL9617C 进入 U-Boot 恢复网页 (`http://192.168.0.1`) 时请连接普通 **1G LAN 口**（恢复模式下 2.5G PHY 不启用）。",
+              "",
+              f"<!-- openonu-meta source_sha:{os.environ['SOURCE_SHA']} -->",
+          ])
+
+          with open("release_notes.md", "w", encoding="utf-8") as fh:
+              fh.write("\n".join(notes) + "\n")
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
+              fh.write(f"title={title}\n")
+              fh.write(f"total_files={len(itb_files)}\n")
+          PY
+
+      - name: Atomic Publish GitHub Release (Draft -> Retry Upload -> Publish)
+        if: steps.eval.outputs.can_publish == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TARGET_REPO: ${{ github.repository }}
+          TARGET_SHA: ${{ github.sha }}
+          TAG: ${{ needs.prepare.outputs.release_tag }}
+          REPLACE_RELEASE: ${{ needs.prepare.outputs.replace_release }}
+          TITLE: ${{ steps.package.outputs.title }}
+          TOTAL_FILES: ${{ steps.package.outputs.total_files }}
+          IS_PARTIAL: ${{ steps.eval.outputs.is_partial }}
+        run: |
+          set -euo pipefail
+
+          # 1. 处理已有标签冲突 (参考 PonWRT-TYFZA1 replace_release 机制)
+          if gh release view "$TAG" --repo "$TARGET_REPO" >/dev/null 2>&1; then
+            if [ "$REPLACE_RELEASE" = "true" ]; then
+              echo "Deleting existing release & tag $TAG before republishing..."
+              gh release delete "$TAG" --repo "$TARGET_REPO" --yes --cleanup-tag || true
+              sleep 3
+            else
+              echo "::error::Release '$TAG' already exists! Set replace_release=true or pick a different release_tag."
+              exit 1
+            fi
+          fi
+
+          # 2. 创建 Draft Release (避免上传中途对外暴露半成品)
+          EXTRA_FLAGS=()
+          if [ "$IS_PARTIAL" = "true" ]; then
+            EXTRA_FLAGS+=(--prerelease)
+          fi
+          gh release create "$TAG" \
+            --repo "$TARGET_REPO" \
+            --target "$TARGET_SHA" \
+            --title "$TITLE" \
+            --notes-file release_notes.md \
+            --draft "${EXTRA_FLAGS[@]}"
+
+          # 3. 逐个资产带重试上传 (防止多达 80+ 个 .itb 时因单次 API 抖动导致整个发布失败)
+          upload_with_retry() {
+            local file="$1"
+            local attempt=1
+            while [ "$attempt" -le 3 ]; do
+              if gh release upload "$TAG" "$file" --repo "$TARGET_REPO" --clobber; then
+                return 0
+              fi
+              echo "::warning::Upload failed for $(basename "$file") (attempt $attempt/3), retrying..."
+              sleep $((attempt * 5))
+              attempt=$((attempt + 1))
+            done
+            echo "::error::Failed to upload $(basename "$file") after 3 attempts."
+            return 1
+          }
+
+          for f in release_assets/*; do
+            upload_with_retry "$f"
+          done
+
+          # 4. 全部资产就绪后原子转正发布
+          gh release edit "$TAG" --repo "$TARGET_REPO" --draft=false
+
+          {
+            echo "### 🚀 GitHub Release 已原子发布"
+            echo "- **Tag**: \`$TAG\`"
+            echo "- **Title**: $TITLE"
+            echo "- **Assets**: \`$TOTAL_FILES\` 个 \`.itb\` + \`SHA256SUMS.txt\` + \`build-manifest.json\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Enforce automated release retention policy
+        if: steps.eval.outputs.can_publish == 'true' && needs.prepare.outputs.is_auto_tag == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TARGET_REPO: ${{ github.repository }}
+          KEEP_COUNT: ${{ env.KEEP_AUTO_RELEASES }}
+        run: |
+          set -euo pipefail
+          if ! [[ "$KEEP_COUNT" =~ ^[0-9]+$ ]] || [ "$KEEP_COUNT" -le 0 ]; then
+            echo "Release retention cleanup disabled (KEEP_AUTO_RELEASES=$KEEP_COUNT)."
+            exit 0
+          fi
+          OLD_TAGS="$(gh release list --repo "$TARGET_REPO" --limit 100 --json tagName,isDraft \
+            --jq "[.[] | select(.isDraft == false and (.tagName | test(\"^v[0-9]{8}-r[0-9]+$\"))) | .tagName][${KEEP_COUNT}:][]" || true)"
+          if [ -z "$OLD_TAGS" ]; then
+            echo "No old automated releases to prune (retention limit: $KEEP_COUNT)."
+            exit 0
+          fi
+          while IFS= read -r old_tag; do
+            [ -n "$old_tag" ] || continue
+            echo "Pruning old automated release: $old_tag"
+            gh release delete "$old_tag" --repo "$TARGET_REPO" --yes --cleanup-tag || true
+          done <<< "$OLD_TAGS"
