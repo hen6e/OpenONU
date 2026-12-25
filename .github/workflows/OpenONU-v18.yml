@@ -29,8 +29,8 @@ env:
   #    可选 BUILD_TRIGGER_MODE: 'weekly_fri' / 'daily' / 'weekly:1,5' / 'monthly_1' / 'monthly:1,15' / 'upstream' / 'off'
   # ---------------------------------------------------------------------------
   CONFIG_1_TRIGGER: |
-    Y|BUILD_TRIGGER_MODE: 'weekly_fri'   # 【总触发开关】默认每周五统一编译一次（改 N| 或留空 = 仅手动触发）
-    Y|SCHEDULE_TIME: '14:29'             # 定时编译执行时间 (UTC+8 台北/北京时间 14:29 = UTC 06:29)
+    N|BUILD_TRIGGER_MODE: 'weekly_fri'   # 【总触发开关】默认每周五统一编译一次（改 N| 或留空 = 仅手动触发）
+    N|SCHEDULE_TIME: '14:29'             # 定时编译执行时间 (UTC+8 台北/北京时间 14:29 = UTC 06:29)
 
   # ---------------------------------------------------------------------------
   # 2. 编译系统平台（一行一个值；两个都有则双编，空则全编；OpenONU 为 OpenWrt 底座，ImmortalWrt 自动忽略）
@@ -46,8 +46,8 @@ env:
   #    - Pro  : 在 Std 精简硬件基线上叠加 CONFIG_4_PRO_MODULES（Nikki + UPX mihomo/yq + rtp2httpd）
   # ---------------------------------------------------------------------------
   CONFIG_3_EDITION: |
-    Y|Orig                               # 原厂忠实版（忠实于上游原配置插件，保留原版主题与全部上游内置功能）
-    Y|Std                                # 标准精简版（硬件驱动零裁剪 + 裁剪非必需重型插件 + 严格按 Std 清单含硬盘休眠与 USB 存储驱动）
+    N|Orig                               # 原厂忠实版（忠实于上游原配置插件，保留原版主题与全部上游内置功能）
+    N|Std                                # 标准精简版（硬件驱动零裁剪 + 裁剪非必需重型插件 + 严格按 Std 清单含硬盘休眠与 USB 存储驱动）
     Y|Pro                                # 专业增强版（硬件驱动零裁剪 + 裁剪非必需重型插件 + Std 清单 + Pro 清单 Nikki/rtp2httpd）
 
   # ---------------------------------------------------------------------------
@@ -163,7 +163,7 @@ env:
   # 6. 编译版本（仅一行有效值；release-1 自动跟踪 OpenONU 主分支最新稳定基线；亦可填指定分支/Tag/SHA）
   # ---------------------------------------------------------------------------
   CONFIG_6_VERSION: |
-    Y|release-1
+    Y|v20261223-r19
 
   # ---------------------------------------------------------------------------
   # 7. 编译机型（一行一个值；【光猫支持 ALL】将下方 N|ALL 改为 Y|ALL 即可一键编译全部 26 款 OpenONU 机型）
@@ -172,14 +172,14 @@ env:
   # ---------------------------------------------------------------------------
   CONFIG_7_DEVICES: |
     N|ALL                                # 改为 Y|ALL 即一键编译 OpenONU 全部 26 款机型 (AN7581 14款 + AN7583 2款 + RTL9617C 10款)
-    Y|fiberhome_hg5382a|烽火 HG5382A|Airoha AN7581 · 10G PON · 2.5G LAN (支持 7.4 + 6.18 双内核)
-    Y|tianyi_tyfza1_2p5g|TYFZA1 光猫 (2.5G FPGA)|Realtek RTL9617C · 10G PON · AX3000 WFO · FXS + FTTR
+    N|fiberhome_hg5382a|烽火 HG5382A|Airoha AN7581 · 10G PON · 2.5G LAN (支持 7.4 + 6.18 双内核)
+    N|tianyi_tyfza1_2p5g|TYFZA1 光猫 (2.5G FPGA)|Realtek RTL9617C · 10G PON · AX3000 WFO · FXS + FTTR
     N|tianyi_tyfza1_2p5g_asic|TYFZA1 光猫 (2.5G ASIC)|Realtek RTL9617C · 10G PON · AX3000 WFO · UMM1001M FTTR
     N|nokia_xg-040g-md-ubi|Nokia XG-040G-MD|Airoha AN7581 · 10G PON · UBI
     N|nokia_xg-040g-tf-ubi|Nokia XG-040G-TF|Airoha AN7581 · 10G PON · UBI
     N|fiberhome_hg5585f-ct|烽火 HG5585F (电信版)|Airoha AN7581 · 10G PON · UBI
     N|fiberhome_hg5585f-cu|烽火 HG5585F (联通版)|Airoha AN7581 · 10G PON · UBI
-    N|nokia_xg-040g-mf-ubi|Nokia XG-040G-MF|Airoha AN7583 · 10G PON · UBI
+    Y|nokia_xg-040g-mf-ubi|Nokia XG-040G-MF|Airoha AN7583 · 10G PON · UBI
     N|fiberhome_hg5580a-ubi|烽火 HG5580A / HG5380A|Airoha AN7583 · 10G PON · UBI
     N|youhua_pt1570_h10_ct_2p5g|友华 PT1570-H10-CT 2.5G|Realtek RTL9617C · 10G PON · AX3000 WFO · FXS
 
@@ -207,7 +207,7 @@ env:
     Y|CONFIG_FALLBACK_MODE: 'strict'     # 上游 configs/ 缺失或剧变策略: 'strict' (推荐秒级阻断防翻车) / 'minimal' (最小基线应急)
     Y|CUSTOM_CONFIG_FILE: ''             # 可选：自定义附加 .config 相对路径（支持本仓库或源码树内路径）
     Y|SKIP_IF_UPSTREAM_UNCHANGED: 'N'    # 周五定时构建是否在上游无新 Commit 时跳过（N=每周五同步最新插件与核心 / Y=仅变更时编）
-    Y|LAN_IP: ''                         # 默认 LAN IP（留空 '' 沿用 OpenONU 原厂默认）
+    Y|LAN_IP: '10.0.10.1'                         # 默认 LAN IP（留空 '' 沿用 OpenONU 原厂默认）
     Y|DEVICE_HOSTNAME: 'OpenONU'         # 默认光猫主机名
     Y|ENABLE_DL_CACHE: 'Y'               # 启用共享 dl/ 源码包缓存
     Y|ENABLE_CCACHE: 'N'                 # 可选受限 ccache（单切片限 1.2G）
