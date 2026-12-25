@@ -127,7 +127,7 @@ env:
     N|usb-modeswitch|【可后装】【关键工具】USB 网卡模式切换工具（将免驱光盘模式切为网卡/串口模式；自动拉起 libusb-1.0）
     N|picocom|【可后装】【独立工具】轻量级串口调试终端（收发 AT 指令调试 4G/5G 模组）
     # --- [4] 功能增强与视觉主题插件（均为用户态套件，可后期自行安装；默认 Y| 预装，改为 N| 可精简） ---
-    Y|luci-theme-argon|【推荐预置/可后装】【关键插件】Argon 现代化视觉主题（预置可自动设为系统默认界面，Feed 未收录时自动兜底拉取；亦可后期安装）
+    N|luci-theme-argon|【推荐预置/可后装】【关键插件】Argon 现代化视觉主题（预置可自动设为系统默认界面，Feed 未收录时自动兜底拉取；亦可后期安装）
     Y|luci-app-ttyd|【可后装】【关键插件】TTYD 网页终端界面（浏览器直接访问光猫命令行；自动拉起 ttyd 主程序）
     Y|luci-i18n-ttyd-zh-cn|【可后装】【关联包】TTYD 简体中文语言包（配套上方 luci-app-ttyd，不会自动拉起，需显式启用）
     Y|openssh-sftp-server|【可后装】【独立工具】OpenSSH SFTP 文件传输服务（WinSCP / FileZilla 传文件必备）
